@@ -338,16 +338,30 @@ def cleanup_transcribed_videos(
     resolved_root = download_root.resolve()
     conn = _open_readonly_sqlite(db_path)
     try:
-        rows = conn.execute(
+        all_rows = conn.execute(
             """
             SELECT id, source_group, video_id, video_path, audio_path, txt_path, srt_path, json_path, asr_status
             FROM media_items
-            WHERE asr_status = 'done'
             ORDER BY id
             """
         ).fetchall()
     finally:
         conn.close()
+
+    artifact_owners: dict[tuple[str, str], set[int]] = {}
+    for row in all_rows:
+        row_id = int(row["id"])
+        for col in ("audio_path", "txt_path", "srt_path", "json_path"):
+            raw_path = row[col]
+            if not raw_path:
+                continue
+            try:
+                norm = os.path.normcase(str(Path(str(raw_path)).resolve()))
+            except OSError:
+                norm = os.path.normcase(str(raw_path))
+            artifact_owners.setdefault((col, norm), set()).add(row_id)
+
+    rows = [r for r in all_rows if r["asr_status"] == "done"]
 
     for row in rows:
         grp = str(row["source_group"])
@@ -390,6 +404,24 @@ def cleanup_transcribed_videos(
 
         if missing_artifacts:
             log(f"[cleanup] KEEP {vpath.name} (missing/empty: {', '.join(missing_artifacts)})")
+            summary.kept_unsafe_or_incomplete += 1
+            continue
+
+        shared_artifacts: list[str] = []
+        check_cols = ("audio_path", "txt_path", "srt_path", "json_path") if require_json else ("audio_path", "txt_path", "srt_path")
+        for col in check_cols:
+            raw_path = row[col]
+            if not raw_path:
+                continue
+            try:
+                norm = os.path.normcase(str(Path(str(raw_path)).resolve()))
+            except OSError:
+                norm = os.path.normcase(str(raw_path))
+            if len(artifact_owners.get((col, norm), ())) > 1:
+                shared_artifacts.append(col)
+
+        if shared_artifacts:
+            log(f"[cleanup] KEEP {vpath.name} (shared/colliding artifact path: {', '.join(shared_artifacts)})")
             summary.kept_unsafe_or_incomplete += 1
             continue
 

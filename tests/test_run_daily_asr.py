@@ -181,6 +181,12 @@ def test_cleanup_deletes_only_fully_verified_videos_and_keeps_mp3(tmp_path: Path
     # Case 4: Video outside download_root -> MUST KEEP video (path traversal safety)
     outside = tmp_path / "outside.mp4"
     outside.write_bytes(b"precious")
+    a_out = tmp_path / "asr" / "data" / "audio" / "bili_100" / "v_out.mp3"
+    t_out = tmp_path / "asr" / "data" / "transcripts" / "bili_100" / "v_out.txt"
+    s_out = tmp_path / "asr" / "data" / "transcripts" / "bili_100" / "v_out.srt"
+    j_out = tmp_path / "asr" / "data" / "transcripts" / "bili_100" / "v_out.json"
+    for p, data in [(a_out, b"mp3"), (t_out, b"hello"), (s_out, b"srt"), (j_out, b"{}")]:
+        p.write_bytes(data)
 
     db_path = tmp_path / "asr" / "data" / "pipeline.db"
     conn = _init_pipeline_db(db_path)
@@ -194,8 +200,8 @@ def test_cleanup_deletes_only_fully_verified_videos_and_keeps_mp3(tmp_path: Path
         [
             ("bili_100", "BV1ok", "Ok", str(v_ok), v_ok.name, "done", str(a_ok), "done", str(t_ok), str(s_ok), str(j_ok)),
             ("bili_100", "BV1nj", "NoJson", str(v_nojson), v_nojson.name, "done", str(a_nj), "done", str(t_nj), str(s_nj), None),
-            ("bili_100", "BV1fl", "Fail", str(v_fail), v_fail.name, "done", str(a_ok), "failed", None, None, None),
-            ("bili_100", "BV1out", "Out", str(outside), outside.name, "done", str(a_ok), "done", str(t_ok), str(s_ok), str(j_ok)),
+            ("bili_100", "BV1fl", "Fail", str(v_fail), v_fail.name, "done", str(tmp_path / "v_fl.mp3"), "failed", None, None, None),
+            ("bili_100", "BV1out", "Out", str(outside), outside.name, "done", str(a_out), "done", str(t_out), str(s_out), str(j_out)),
         ],
     )
     conn.commit()
@@ -324,3 +330,67 @@ def test_execute_pipeline_full_flow_with_save_json_and_cleanup(tmp_path: Path) -
     assert not video_file.exists()
     assert audio_file.exists()
     assert txt_file.exists() and srt_file.exists() and json_file.exists()
+
+
+def test_cleanup_keeps_videos_when_transcript_path_collides(tmp_path: Path) -> None:
+    download_root = tmp_path / "downloads"
+    video_dir = download_root / "bilibili" / "bili_23191782"
+    video_dir.mkdir(parents=True)
+    v1 = video_dir / "2021-05-24 - 致分哲小将2.0 [BV19h411Y7bv_p1].mp4"
+    v2 = video_dir / "2021-05-24 - 致分哲小将2.0 [BV19h411Y7bv_p2].mp4"
+    v1.write_bytes(b"video-p1")
+    v2.write_bytes(b"video-p2")
+
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    a1 = audio_dir / "p1.mp3"
+    a2 = audio_dir / "p2.mp3"
+    a1.write_bytes(b"mp3-p1")
+    a2.write_bytes(b"mp3-p2")
+
+    tr_dir = tmp_path / "transcripts"
+    tr_dir.mkdir()
+    shared_txt = tr_dir / "2021-05-24 - 致分哲小将2.txt"
+    shared_srt = tr_dir / "2021-05-24 - 致分哲小将2.srt"
+    shared_json = tr_dir / "2021-05-24 - 致分哲小将2.json"
+    shared_txt.write_text("p2 text", encoding="utf-8")
+    shared_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\np2\n", encoding="utf-8")
+    shared_json.write_text("{}", encoding="utf-8")
+
+    db_path = tmp_path / "pipeline.db"
+    conn = _init_pipeline_db(db_path)
+    for vid, vfile, afile in [
+        ("BV19h411Y7bv_p1", v1, a1),
+        ("BV19h411Y7bv_p2", v2, a2),
+    ]:
+        conn.execute(
+            """
+            INSERT INTO media_items (
+                source_group, video_id, title, video_path, video_rel_path,
+                audio_status, audio_path, asr_status, txt_path, srt_path, json_path
+            ) VALUES (?, ?, ?, ?, ?, 'done', ?, 'done', ?, ?, ?)
+            """,
+            (
+                "bili_23191782",
+                vid,
+                vfile.stem,
+                str(vfile),
+                vfile.name,
+                str(afile),
+                str(shared_txt),
+                str(shared_srt),
+                str(shared_json),
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+    summary = job.cleanup_transcribed_videos(
+        db_path=db_path,
+        download_root=download_root,
+        allowed_groups={"bili_23191782"},
+        require_json=True,
+    )
+    assert summary.deleted == 0
+    assert summary.kept_unsafe_or_incomplete == 2
+    assert v1.exists() and v2.exists()
